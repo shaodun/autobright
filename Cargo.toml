@@ -1,0 +1,25 @@
+[package]
+name = "autobright"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A lightweight Windows tray utility for per-monitor brightness control"
+license = "MIT"
+
+[dependencies]
+directories = "6.0"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.9"
+
+[target.'cfg(windows)'.dependencies]
+brightness = { version = "0.8", default-features = false, features = ["blocking"] }
+tray-icon = "0.24.1"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+lto = "thin"
+strip = true

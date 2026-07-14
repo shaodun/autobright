@@ -1,15 +1,28 @@
 mod popup;
 
-use std::{collections::HashMap, error::Error, mem::zeroed, ptr::null_mut, sync::mpsc, thread};
+use std::{
+    collections::HashMap,
+    error::Error,
+    mem::zeroed,
+    ptr::null_mut,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
 
 use autobright::config::{AppConfig, ConfigStore};
 use brightness::blocking::{
     Brightness, BrightnessDevice, brightness_devices, windows::BrightnessExt,
 };
 use tray_icon::{
-    Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu},
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows_sys::Win32::{
     Foundation::{HWND, POINT},
     UI::WindowsAndMessaging::{
@@ -36,6 +49,7 @@ struct MonitorSnapshot {
 #[derive(Clone)]
 enum AppEvent {
     Menu(MenuId),
+    RefreshDisplays,
     TogglePopup(POINT),
 }
 
@@ -51,7 +65,6 @@ struct BrightnessWorker {
 
 #[derive(Debug, Clone)]
 enum Action {
-    ApplySaved,
     ToggleAutoApply,
     Refresh,
     SetAll(u32),
@@ -110,18 +123,36 @@ pub fn run() -> AppResult<()> {
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         let _ = menu_sender.send(AppEvent::Menu(event.id));
     }));
-    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-        if let TrayIconEvent::DoubleClick {
+    let click_sequence = Arc::new(AtomicU64::new(0));
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
+        TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } => {
+            let sequence = click_sequence.fetch_add(1, Ordering::Relaxed) + 1;
+            let click_sequence = Arc::clone(&click_sequence);
+            let sender = sender.clone();
+            let double_click_time = unsafe { GetDoubleClickTime() };
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(double_click_time as u64));
+                if click_sequence.load(Ordering::Relaxed) == sequence {
+                    let _ = sender.send(AppEvent::RefreshDisplays);
+                }
+            });
+        }
+        TrayIconEvent::DoubleClick {
             position,
             button: MouseButton::Left,
             ..
-        } = event
-        {
+        } => {
+            click_sequence.fetch_add(1, Ordering::Relaxed);
             let _ = sender.send(AppEvent::TogglePopup(POINT {
                 x: position.x.round() as i32,
                 y: position.y.round() as i32,
             }));
         }
+        _ => {}
     }));
 
     let mut app = App {
@@ -179,6 +210,7 @@ fn run_message_loop(
         while let Ok(event) = receiver.try_recv() {
             match event {
                 AppEvent::Menu(id) => app.handle_menu_event(&id)?,
+                AppEvent::RefreshDisplays => app.refresh_displays()?,
                 AppEvent::TogglePopup(point) => {
                     app.popup.toggle_near(point);
                 }
@@ -235,10 +267,6 @@ impl App {
         };
 
         match action {
-            Action::ApplySaved => {
-                apply_saved_preferences(&self.config);
-                self.refresh_menu()?;
-            }
             Action::ToggleAutoApply => {
                 self.config.apply_on_start = !self.config.apply_on_start;
                 if !self.config.apply_on_start {
@@ -248,10 +276,7 @@ impl App {
                 self.store.save(&self.config)?;
             }
             Action::Refresh => {
-                if self.config.apply_on_start {
-                    apply_saved_preferences(&self.config);
-                }
-                self.refresh_menu()?;
+                self.refresh_displays()?;
             }
             Action::SetAll(value) => {
                 let updated = set_all_monitors(value);
@@ -284,14 +309,24 @@ impl App {
         let monitors = enumerate_monitors();
         let old_ids: Vec<_> = self.monitors.iter().map(|item| &item.id).collect();
         let new_ids: Vec<_> = monitors.iter().map(|item| &item.id).collect();
+        let became_readable = any_monitor_became_readable(&self.monitors, &monitors);
 
-        if old_ids != new_ids {
+        if old_ids != new_ids || became_readable {
             if self.config.apply_on_start {
                 apply_saved_preferences(&self.config);
             }
             self.refresh_menu()?;
+        } else {
+            self.monitors = monitors;
         }
         Ok(())
+    }
+
+    fn refresh_displays(&mut self) -> AppResult<()> {
+        if self.config.apply_on_start {
+            apply_saved_preferences(&self.config);
+        }
+        self.refresh_menu()
     }
 
     fn apply_after_power_restore(&mut self) -> AppResult<()> {
@@ -517,6 +552,16 @@ fn remember_current(config: &mut AppConfig, monitors: &[MonitorSnapshot]) {
     }
 }
 
+fn any_monitor_became_readable(previous: &[MonitorSnapshot], current: &[MonitorSnapshot]) -> bool {
+    current.iter().any(|monitor| {
+        monitor.brightness.is_some()
+            && previous
+                .iter()
+                .find(|item| item.id == monitor.id)
+                .is_some_and(|item| item.brightness.is_none())
+    })
+}
+
 fn build_menu(
     monitors: &[MonitorSnapshot],
     config: &AppConfig,
@@ -539,10 +584,6 @@ fn build_menu(
     );
     actions.insert(auto_apply.id().clone(), Action::ToggleAutoApply);
     menu.append(&auto_apply)?;
-
-    let apply = MenuItem::new("立即应用已保存亮度", true, None);
-    actions.insert(apply.id().clone(), Action::ApplySaved);
-    menu.append(&apply)?;
 
     let refresh = MenuItem::new("刷新显示器", true, None);
     actions.insert(refresh.id().clone(), Action::Refresh);
@@ -601,4 +642,33 @@ fn create_tray_icon() -> AppResult<Icon> {
     const SIZE: u32 = 32;
     let rgba = include_bytes!("../resources/tray-icon.rgba").to_vec();
     Ok(Icon::from_rgba(rgba, SIZE, SIZE)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn monitor(id: &str, brightness: Option<u32>) -> MonitorSnapshot {
+        MonitorSnapshot {
+            id: id.into(),
+            name: id.into(),
+            brightness,
+        }
+    }
+
+    #[test]
+    fn detects_monitor_becoming_readable_after_power_on() {
+        let previous = vec![monitor("display-a", None)];
+        let current = vec![monitor("display-a", Some(60))];
+
+        assert!(any_monitor_became_readable(&previous, &current));
+    }
+
+    #[test]
+    fn normal_brightness_change_is_not_treated_as_reconnection() {
+        let previous = vec![monitor("display-a", Some(40))];
+        let current = vec![monitor("display-a", Some(60))];
+
+        assert!(!any_monitor_became_readable(&previous, &current));
+    }
 }

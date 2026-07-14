@@ -14,6 +14,7 @@ pub const CONFIG_VERSION: u32 = 1;
 pub struct AppConfig {
     pub version: u32,
     pub apply_on_start: bool,
+    pub merge_displays: bool,
     pub monitors: BTreeMap<String, MonitorPreference>,
 }
 
@@ -22,6 +23,7 @@ impl Default for AppConfig {
         Self {
             version: CONFIG_VERSION,
             apply_on_start: true,
+            merge_displays: false,
             monitors: BTreeMap::new(),
         }
     }
@@ -117,7 +119,10 @@ mod tests {
     fn round_trip_preserves_monitor_preferences() {
         let path = temp_config_path("roundtrip");
         let store = ConfigStore::at(&path);
-        let mut config = AppConfig::default();
+        let mut config = AppConfig {
+            merge_displays: true,
+            ..AppConfig::default()
+        };
         config.remember("DISPLAY\\ABC", "Office monitor", 63);
         store.save(&config).unwrap();
 
